@@ -782,6 +782,8 @@ var min2phase = (function() {
 				this.appendSolMove(this.preMoves[i]);
 			}
 			this.sol = this.moveSol.length;
+			this.bestPhase1Length = this.depth1;
+			this.bestPhase2Length = depth2;
 			this.moveSol = this.solutionToString();
 		}
 		if (depth2 != maxDep2 - 1) { //At least one solution has been found.

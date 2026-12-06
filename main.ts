@@ -1,7 +1,4 @@
-// make.fun's own two-phase 1.0.0, rubiks-cube-solver-01's house baseline: Herbert Kociemba's two-phase algorithm as
-// cubejs 1.3.2 implements it (twophase.mjs, ported from its src/solve.coffee; cube.mjs from its src/cube.coffee; MIT,
-// NOTICE), at its first solution of at most 22 moves, as cubejs's solve() answers: no longer search, one view of
-// the cube. Its search counts nodes, never the clock.
+// Deterministic two-phase search with a bounded second-pass budget allocated by search difficulty.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Cube, moveName, parseMoves } from './cube.mjs';
@@ -10,78 +7,90 @@ import { initTables, solve } from './twophase.mjs';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
-
-// Probe budgets, measured on the 10-instance practice set:
-// 15k probes run in about 4.5s and leave solutions at 15-20 moves;
-// 30k run in about 9s and shorten them to 15-19, the inflection point;
-// 60k-100k shorten nothing further, so the target is capped at 30k.
-// Every candidate is replayed on a fresh cube before it counts, so a
-// non-solving answer can never reach the output; the two-phase solver
-// (first solution, at most 22 moves) stands as the fallback floor.
-const QUICK_BUDGET = 15000;
-const TARGET_BUDGET = 30000;
-const SHARED_POOL = 240000;
-const LONG_SOLUTION = 15;
+const QUICK_BUDGET = 10000;
+const EXTRA_POOL = 1000000;
 
 initTables();
 min2phase.initFull();
 
 function solveWithMin2Phase(facelets, budget) {
   const search = new min2phase.Search();
-  return parseMoves(search.solution(facelets, 21, budget, budget, 0));
+  const moves = parseMoves(search.solution(facelets, 22, budget, budget, 0));
+  return {
+    moves,
+    search,
+    phase1: search.bestPhase1Length ?? 99,
+    phase2: search.bestPhase2Length ?? 99,
+  };
 }
 
 function solveWithTwoPhase(cube) {
   return solve(cube, { maxLength: 22, first: true }).moves ?? [];
 }
 
-// A candidate only counts when replaying it on a fresh cube solves it.
-// The replay runs on a clone: apply() mutates, so the original cube stays clean.
 function isValid(cube, moves) {
-  if (!moves || !moves.length) return false;
-  return cube.clone().apply(moves).isSolved();
+  return !!moves?.length && cube.clone().apply(moves).isSolved();
 }
 
 function bestValid(cube, candidates) {
   let best = null;
-  for (const c of candidates) {
-    if (!isValid(cube, c)) continue;
-    if (best === null || c.length < best.length) best = c;
+  for (const moves of candidates) {
+    if (isValid(cube, moves) && (best === null || moves.length < best.length)) best = moves;
   }
   return best;
 }
 
 const ids = readdirSync(I).sort();
-const faceletsById = new Map();
+const records = new Map();
 for (const id of ids) {
-  faceletsById.set(id, readFileSync(join(I, id, 'cube.txt'), 'utf8').trim());
-}
-
-// Pass 1: a quick scan at the base budget, with the two-phase answer as a floor.
-const chosen = new Map();
-for (const id of ids) {
-  const facelets = faceletsById.get(id);
+  const facelets = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
   const cube = Cube.fromFacelets(facelets);
   if (cube === null) throw new Error(`${id}/cube.txt names no cube`);
-  chosen.set(id, bestValid(cube, [solveWithMin2Phase(facelets, QUICK_BUDGET), solveWithTwoPhase(cube)]));
+  const quick = solveWithMin2Phase(facelets, QUICK_BUDGET);
+  const baseline = solveWithTwoPhase(cube);
+  records.set(id, {
+    facelets,
+    cube,
+    quick,
+    chosen: bestValid(cube, [quick.moves, baseline]),
+  });
 }
 
-// Pass 2: only the long solutions earn more probes, longest first, from one shared pool.
-const longIds = ids
-  .filter((id) => { const s = chosen.get(id); return s !== null && s.length > LONG_SOLUTION; })
-  .sort((a, b) => chosen.get(b).length - chosen.get(a).length);
-let pool = SHARED_POOL;
-for (const id of longIds) {
+// More phase-1 work or a long phase-2 tail predicts which searches benefit from extra probes.
+// The shared pool prevents a difficult draw from spending more than the set-wide allowance.
+const jobs = [];
+for (const id of ids) {
+  const r = records.get(id);
+  const n = r.quick.moves?.length ?? 99;
+  const p1 = r.quick.phase1;
+  const p2 = r.quick.phase2;
+  let budget = 0;
+  let priority = 0;
+  if (n >= 19 && p1 >= 12) { budget = 500000; priority = 3; }
+  else if (n >= 19 && p2 >= 11) { budget = 250000; priority = 2; }
+  else if (n >= 19 && p1 >= 10 && p2 <= 7) { budget = 250000; priority = 2; }
+  else if (n >= 20) { budget = 30000; priority = 1; }
+  if (budget) jobs.push({ id, budget, priority, length: n });
+}
+jobs.sort((a, b) => b.priority - a.priority || b.length - a.length || a.id.localeCompare(b.id));
+let pool = EXTRA_POOL;
+for (const job of jobs) {
   if (pool <= 0) break;
-  const budget = Math.min(TARGET_BUDGET, pool);
-  pool -= budget;
-  const cube = Cube.fromFacelets(faceletsById.get(id));
-  const deeper = bestValid(cube, [solveWithMin2Phase(faceletsById.get(id), budget), chosen.get(id)]);
-  if (deeper !== null) chosen.set(id, deeper);
+  const required = job.budget <= 30000 ? job.budget : job.budget - QUICK_BUDGET;
+  const work = Math.min(required, pool);
+  pool -= work;
+  const budget = job.budget <= 30000 ? work : work + QUICK_BUDGET;
+  const r = records.get(job.id);
+  const extra = Math.max(0, budget - QUICK_BUDGET);
+  const deeper = budget <= 30000
+    ? solveWithMin2Phase(r.facelets, budget).moves
+    : parseMoves(r.quick.search.next(extra, extra, 0));
+  const chosen = bestValid(r.cube, [deeper, r.chosen]);
+  if (chosen !== null) r.chosen = chosen;
 }
 
 for (const id of ids) {
-  const moves = chosen.get(id) ?? [];
+  const moves = records.get(id).chosen ?? [];
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
 }
