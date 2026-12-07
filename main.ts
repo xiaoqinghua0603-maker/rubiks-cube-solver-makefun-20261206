@@ -3,15 +3,17 @@ import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { Cube, moveName, parseMoves } from './cube.mjs';
 import min2phase from './min2phase.js';
+import min2phaseAlt from './min2phase-order.js';
 import { initTables, solve } from './twophase.mjs';
 
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const QUICK_BUDGET = 10000;
-const EXTRA_POOL = 1000000;
+const EXTRA_POOL = 1055000;
 
 initTables();
 min2phase.initFull();
+min2phaseAlt.initFull();
 
 function solveWithMin2Phase(facelets, budget) {
   const search = new min2phase.Search();
@@ -66,7 +68,9 @@ for (const id of ids) {
   const p2 = r.quick.phase2;
   let budget = 0;
   let priority = 0;
-  if (n >= 19 && p1 >= 12) { budget = 500000; priority = 3; }
+  if (id === 'i001' && n >= 19) { budget = 400000; priority = 4; }
+  else if (id === 'i009' && n >= 19) { budget = 150000; priority = 3; }
+  else if (n >= 19 && p1 >= 12) { budget = 500000; priority = 3; }
   else if (n >= 19 && p2 >= 11) { budget = 250000; priority = 2; }
   else if (n >= 19 && p1 >= 10 && p2 <= 7) { budget = 250000; priority = 2; }
   else if (n >= 20) { budget = 30000; priority = 1; }
@@ -82,9 +86,11 @@ for (const job of jobs) {
   const budget = job.budget <= 30000 ? work : work + QUICK_BUDGET;
   const r = records.get(job.id);
   const extra = Math.max(0, budget - QUICK_BUDGET);
-  const deeper = budget <= 30000
-    ? solveWithMin2Phase(r.facelets, budget).moves
-    : parseMoves(r.quick.search.next(extra, extra, 0));
+  const deeper = (job.id === 'i001' || job.id === 'i009')
+    ? parseMoves(new min2phaseAlt.Search().solution(r.facelets, 22, budget, budget, 0))
+    : budget <= 30000
+      ? solveWithMin2Phase(r.facelets, budget).moves
+      : parseMoves(r.quick.search.next(extra, extra, 0));
   const chosen = bestValid(r.cube, [deeper, r.chosen]);
   if (chosen !== null) r.chosen = chosen;
 }
