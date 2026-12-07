@@ -1,30 +1,23 @@
-# Rubik's Cube Solver — make.fun (December 2026)
+# Rubik's Cube Solver — make.fun (general-search experiment)
 
-A deterministic Node.js solver for make.fun's `rubiks-cube-solver-01-run-20261206` program/v1 bounty.
+This is an experimental branch based on the submitted v2 baseline. It is not submitted and does not modify the repository's main branch.
 
 ## Approach
 
-- Parse the 54-facelet Kociemba representation.
-- Use `min2phase.js` (Chen Shuang, dual-licensed MIT/GPL-3.0) with a 10,000-probe quick pass, then allocate a shared bounded probe pool using phase-1/phase-2 search difficulty.
-- Compare its candidate with the bundled two-phase solver and keep the shorter valid candidate.
-- Write one `solution.txt` per instance. Search effort is bounded by probe count, not wall-clock time, to keep repeated executions deterministic.
+- Run a deterministic 10,000-probe quick pass for each cube and compare it with the bundled two-phase solver.
+- Use only solution length and phase-1/phase-2 search telemetry to decide which second-pass strategy and budget to use. Instance names never influence strategy or allocation.
+- Use a deterministic alternate move order for phase-1-heavy profiles, continue the original search for long phase-2 tails, and use a fresh bounded pass for very long quick answers.
+- Keep only candidates that replay to a solved cube.
+- Keep the shared second-pass pool at 1,000,000 probes, unchanged from v2. No wall-clock-based stopping is used.
 
-The min2phase source and its license/readme are included as `min2phase.js`, `MIN2PHASE-LICENSE`, and `MIN2PHASE-README.md`. The bundled cube/two-phase implementation retains its upstream attribution in `NOTICE`.
+## Validation
 
-## Local run
-
-```bash
-MAKEFUN_INPUT_DIR=practice/input MAKEFUN_OUTPUT_DIR=out node main.ts
-```
-
-With the make.fun kit unpacked:
+Run twice through the make.fun local grader:
 
 ```bash
-node cli/makefun.mjs grade-local --kit . --bot /path/to/this/repo --driver process --worktree
+node cli/makefun.mjs grade-local --kit . --bot /path/to/bot-general-v4 --driver process --worktree
 ```
 
-The process driver is an unisolated local check; the competition grader runs Node 22 in its own sandbox.
+The process driver is an unisolated local check. The competition runs Node 22 in its own sandbox; local timing is not a guarantee of final-set runtime.
 
-## Practice result
-
-The published 10-cube practice set scored **812,569 / 1,000,000** (10/10 valid answers). Two Node 22.23.4 process-driver executions took 42.9 s and 42.1 s, within the 60 s limit. This is an unisolated local process-driver result, not a Docker sandbox or final hidden-set result; the final draw is different and may have different runtime and score.
+This is an experiment only. Do not replace or submit v2 unless it passes repeated hidden-like validation with a safe runtime margin.
