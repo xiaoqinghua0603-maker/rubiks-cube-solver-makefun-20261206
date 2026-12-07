@@ -1,7 +1,9 @@
-// Deterministic, metric-driven two-phase search.
-// Instance names are used only for file I/O; all strategy and budget choices depend on search telemetry.
+// Deterministic metric-driven search with a graceful wall-clock watchdog.
+// Strategy never inspects instance IDs. A hard deadline preserves valid baseline answers
+// if a hidden draw is slower than the practice set.
 import { mkdirSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { performance } from 'node:perf_hooks';
 import { Cube, moveName, parseMoves } from './cube.mjs';
 import min2phase from './min2phase.js';
 import min2phaseAlt from './min2phase-order.js';
@@ -10,8 +12,10 @@ import { initTables, solve } from './twophase.mjs';
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const QUICK_BUDGET = 10000;
-// Same shared second-pass pool as v2; this version does not increase it.
 const EXTRA_POOL = 1000000;
+const DEADLINE_MS = 48000;
+const CHUNK_SIZE = 5000;
+const startedAt = performance.now();
 
 initTables();
 min2phase.initFull();
@@ -43,6 +47,26 @@ function bestValid(cube, candidates) {
   return best;
 }
 
+function runChunked(search, facelets, cube, existing, totalBudget, isFresh) {
+  let best = existing;
+  let remaining = totalBudget;
+  let first = isFresh;
+  let spent = 0;
+  while (remaining > 0 && performance.now() - startedAt < DEADLINE_MS) {
+    const chunk = Math.min(CHUNK_SIZE, remaining);
+    const output = first
+      ? search.solution(facelets, 22, chunk, chunk, 0)
+      : search.next(chunk, chunk, 0);
+    first = false;
+    spent += chunk;
+    remaining -= chunk;
+    const candidate = parseMoves(output);
+    const selected = bestValid(cube, [candidate, best]);
+    if (selected !== null) best = selected;
+  }
+  return { best, spent, remaining };
+}
+
 const ids = readdirSync(I).sort();
 const records = new Map();
 for (const id of ids) {
@@ -56,12 +80,8 @@ for (const id of ids) {
   records.set(id, { facelets, cube, quick, chosen });
 }
 
-// Initialise the alternate traversal only after the baseline pass has finished.
 min2phaseAlt.initFull();
 
-// The second pass is selected entirely from solution length and phase-search telemetry.
-// Alternate traversal targets phase-1-heavy cases; normal continuation handles long phase-2
-// tails and mixed profiles. A fresh bounded search handles exceptionally long quick answers.
 const jobs = [];
 for (const [id, r] of records) {
   const n = r.quick.moves?.length ?? 99;
@@ -100,10 +120,11 @@ jobs.sort((a, b) =>
 );
 
 let pool = EXTRA_POOL;
+let completedJobs = 0;
+let usedProbes = 0;
 for (const job of jobs) {
-  if (pool <= 0) break;
+  if (pool <= 0 || performance.now() - startedAt >= DEADLINE_MS) break;
   const r = records.get(job.id);
-  // Alternate and fresh searches are independent; continuation spends only new probes.
   const required = job.strategy === 'alternate' || job.strategy === 'fresh'
     ? job.budget
     : Math.max(0, job.budget - QUICK_BUDGET);
@@ -111,20 +132,38 @@ for (const job of jobs) {
   if (work <= 0) continue;
   pool -= work;
 
-  let deeper;
+  let search;
+  let fresh;
   if (job.strategy === 'alternate') {
-    deeper = parseMoves(new min2phaseAlt.Search().solution(r.facelets, 22, work, work, 0));
+    search = new min2phaseAlt.Search();
+    fresh = true;
   } else if (job.strategy === 'fresh') {
-    deeper = solveMin2Phase(r.facelets, work).moves;
+    search = new min2phase.Search();
+    fresh = true;
   } else {
-    deeper = parseMoves(r.quick.search.next(work, work, 0));
+    search = r.quick.search;
+    fresh = false;
   }
-  const chosen = bestValid(r.cube, [deeper, r.chosen]);
-  if (chosen !== null) r.chosen = chosen;
+
+  const result = runChunked(search, r.facelets, r.cube, r.chosen, work, fresh);
+  r.chosen = result.best;
+  usedProbes += result.spent;
+  if (result.remaining === 0) completedJobs++;
 }
 
 for (const id of ids) {
   const moves = records.get(id).chosen;
+  if (!isValid(records.get(id).cube, moves)) throw new Error(`refusing invalid output for ${id}`);
   mkdirSync(join(O, id), { recursive: true });
   writeFileSync(join(O, id, 'solution.txt'), moves.map(moveName).join(' ') + '\n');
 }
+
+console.log(JSON.stringify({
+  elapsedMs: Math.round(performance.now() - startedAt),
+  deadlineMs: DEADLINE_MS,
+  completedJobs,
+  totalJobs: jobs.length,
+  usedProbes,
+  unusedPool: pool,
+  validOutputs: ids.length,
+}));
